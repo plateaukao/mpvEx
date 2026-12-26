@@ -124,6 +124,7 @@ class MPVView(
     MPVLib.setOptionString("msg-level", "all=$logLevel")
 
     MPVLib.setPropertyBoolean("keep-open", true)
+    MPVLib.setOptionString("idle", "yes")
     MPVLib.setPropertyBoolean("input-default-bindings", true)
 
     MPVLib.setOptionString("tls-verify", "yes")

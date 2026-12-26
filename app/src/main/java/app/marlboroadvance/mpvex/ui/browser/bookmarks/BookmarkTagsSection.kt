@@ -16,13 +16,17 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import app.marlboroadvance.mpvex.database.repository.BookmarkRepository
 import app.marlboroadvance.mpvex.ui.theme.spacing
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
 
 /**
@@ -35,10 +39,17 @@ fun BookmarkTagsSection(
   onOpenTag: (BookmarkTagScreen) -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val context = LocalContext.current
   val repository = koinInject<BookmarkRepository>()
   val tags by remember { repository.observeTagsWithCounts() }.collectAsState(initial = emptyList())
   val totalCount by remember { repository.observeBookmarkCount() }.collectAsState(initial = 0)
   val untaggedCount by remember { repository.observeUntaggedCount() }.collectAsState(initial = 0)
+
+  LaunchedEffect(Unit) {
+    withContext(Dispatchers.IO) {
+      runCatching { repository.pruneMissingBookmarks(context) }
+    }
+  }
 
   if (totalCount == 0 && tags.isEmpty()) return
 

@@ -23,6 +23,7 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -214,6 +215,18 @@ class PlayerActivity :
    */
   var playlistTotalCount: Int = -1
     private set
+
+  /**
+   * Tracks the most recent playlist navigation direction (+1 forward, -1 backward)
+   * so runtime load failures can skip in the same direction.
+   */
+  private var lastNavigationDirection: Int = 1
+
+  /**
+   * Counts consecutive MPV_EVENT_END_FILE load errors to prevent infinite skip loops
+   * if every item in the playlist is unreadable. Reset when a file loads successfully.
+   */
+  private var consecutiveLoadErrors: Int = 0
 
   /**
    * Indicates whether the current playlist is an M3U playlist sourced from database.
@@ -411,7 +424,30 @@ class PlayerActivity :
     // Set HTTP headers (including referer) BEFORE playing the file
     setHttpHeadersFromExtras(intent.extras)
 
-    getPlayableUri(intent)?.let(player::playFile)
+    if (playlist.isNotEmpty()) {
+      val resolved = resolveInitialPlaylistItem()
+      if (resolved == null) {
+        Toast.makeText(this, "Video file not found", Toast.LENGTH_SHORT).show()
+        finish()
+        return
+      }
+      val (resolvedIndex, playableUri) = resolved
+      if (resolvedIndex != playlistIndex) {
+        playlistIndex = resolvedIndex
+        val resolvedUri = playlist[resolvedIndex]
+        fileName = getFileNameFromUri(resolvedUri)
+        mediaIdentifier = getMediaIdentifierFromUri(resolvedUri, fileName)
+        setHttpHeadersForUri(resolvedUri)
+        if (playlistPositions.isNotEmpty()) {
+          playlistPositions.getOrNull(resolvedIndex)?.takeIf { it >= 0 }?.let { posMs ->
+            intent.putExtra("position", posMs.toInt())
+          } ?: intent.removeExtra("position")
+        }
+      }
+      player.playFile(playableUri)
+    } else {
+      getPlayableUri(intent)?.let(player::playFile)
+    }
 
     // Only set orientation immediately if NOT in Video mode
     // For Video mode, wait for video-params/aspect to become available
@@ -1328,9 +1364,19 @@ class PlayerActivity :
    * @param index The index of the playlist item to play
    */
   internal fun playPlaylistItem(index: Int) {
-    if (index in playlist.indices) {
-      loadPlaylistItem(index)
+    val uri = playlist.getOrNull(index) ?: return
+    val playableUri = uri.resolvePlayablePlaylistUri(this)
+    if (playableUri == null) {
+      Log.w(TAG, "Cannot play missing/unplayable playlist item at index $index: $uri")
+      Toast.makeText(this, "Video file not found", Toast.LENGTH_SHORT).show()
+      return
     }
+    if (viewModel.shuffleEnabled.value) {
+      val pos = shuffledIndices.indexOf(index)
+      if (pos >= 0) shuffledPosition = pos
+    }
+    lastNavigationDirection = 1
+    loadPlaylistItemInternal(index, playableUri)
   }
 
   /**
@@ -1506,33 +1552,21 @@ class PlayerActivity :
 
       // Handle playlist playback
       if (playlist.isNotEmpty()) {
-        val hasNextItem = if (viewModel.shuffleEnabled.value) {
-          shuffledPosition < shuffledIndices.size - 1
-        } else {
-          playlistIndex < playlist.size - 1
-        }
-
-        // Check if autoplay next video is enabled
         val autoplayEnabled = playerPreferences.autoplayNextVideo.get()
+        val repeatPlaylist = viewModel.shouldRepeatPlaylist()
 
-        if (hasNextItem && (autoplayEnabled || viewModel.shouldRepeatPlaylist())) {
-          // Play next item in playlist
-          playNext()
-        } else if (viewModel.shouldRepeatPlaylist()) {
-          // At end of playlist with repeat ALL: restart from beginning
-          if (viewModel.shuffleEnabled.value) {
-            // Regenerate shuffle order and start from beginning
-            generateShuffledIndices()
-            shuffledPosition = 0
-            playlistIndex = shuffledIndices[0]
-            loadPlaylistItem(playlistIndex)
-          } else {
-            // Normal mode: restart from index 0
-            playlistIndex = 0
-            loadPlaylistItem(0)
+        if (autoplayEnabled || repeatPlaylist) {
+          val advanced = advancePlaylist(
+            direction = 1,
+            allowWrap = repeatPlaylist,
+            regenerateShuffleOnWrap = true,
+            showToastOnFailure = false,
+          )
+          if (!advanced && playerPreferences.closeAfterReachingEndOfVideo.get()) {
+            finishAndRemoveTask()
           }
         } else if (playerPreferences.closeAfterReachingEndOfVideo.get()) {
-          // No autoplay or no next item, end of playlist: close if setting is enabled
+          // No autoplay and no repeat: close if setting is enabled
           finishAndRemoveTask()
         }
         // If autoplay is off and closeAfterReachingEndOfVideo is off, just stay on current video
@@ -1629,9 +1663,10 @@ class PlayerActivity :
    *
    * @param eventId The MPV event ID
    */
-  internal fun event(eventId: Int) {
+  internal fun event(eventId: Int, data: MPVNode) {
     when (eventId) {
       MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
+        consecutiveLoadErrors = 0
         handleFileLoaded()
         isReady = true
       }
@@ -1642,7 +1677,37 @@ class PlayerActivity :
           isReady = true
         }
       }
+
+      MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
+        val reason = runCatching { data["reason"]?.asString() }.getOrNull()
+        if (reason == "error") {
+          val fileError = runCatching { data["file_error"]?.asString() }.getOrNull()
+          Log.w(TAG, "MPV_EVENT_END_FILE error ($fileError) at playlistIndex=$playlistIndex")
+          handleLoadError()
+        }
+      }
     }
+  }
+
+  /**
+   * Recover when MPV fails to load a file (e.g. deleted between check and open, or unreadable).
+   * In a playlist, skips to the next playable item in the current navigation direction instead of
+   * hanging on an unloaded/idle player.
+   */
+  private fun handleLoadError() {
+    if (isFinishing || player.isExiting) return
+    if (playlist.isNotEmpty()) {
+      consecutiveLoadErrors++
+      if (consecutiveLoadErrors < playlist.size) {
+        val advanced = advancePlaylist(
+          direction = lastNavigationDirection,
+          allowWrap = viewModel.shouldRepeatPlaylist(),
+          showToastOnFailure = false,
+        )
+        if (advanced) return
+      }
+    }
+    Toast.makeText(this, "Unable to play video", Toast.LENGTH_SHORT).show()
   }
 
   /**
@@ -1981,7 +2046,8 @@ class PlayerActivity :
    * @param mediaTitle The title of the media being played
    */
   private fun saveVideoPlaybackState(mediaTitle: String) {
-    if (mediaIdentifier.isBlank()) return
+    val idToSave = mediaIdentifier
+    if (idToSave.isBlank()) return
 
     // Cancel any previous pending save operation
     savePlaybackStateJob?.cancel()
@@ -1989,8 +2055,8 @@ class PlayerActivity :
     // Launch new save job and track it
     savePlaybackStateJob = lifecycleScope.launch(Dispatchers.IO) {
       runCatching {
-        val oldState = playbackStateRepository.getVideoDataByTitle(mediaIdentifier)
-        Log.d(TAG, "Saving playback state for: $mediaTitle (identifier: $mediaIdentifier)")
+        val oldState = playbackStateRepository.getVideoDataByTitle(idToSave)
+        Log.d(TAG, "Saving playback state for: $mediaTitle (identifier: $idToSave)")
 
         val lastPosition = calculateSavePosition(oldState)
         val duration = viewModel.duration ?: 0
@@ -1998,7 +2064,7 @@ class PlayerActivity :
 
         playbackStateRepository.upsert(
           PlaybackStateEntity(
-            mediaTitle = mediaIdentifier,
+            mediaTitle = idToSave,
             lastPosition = lastPosition,
             playbackSpeed = MPVLib.getPropertyDouble("speed") ?: DEFAULT_PLAYBACK_SPEED,
             videoZoom = MPVLib.getPropertyDouble("video-zoom")?.toFloat() ?: 0f,
@@ -2342,10 +2408,36 @@ class PlayerActivity :
     setHttpHeadersFromExtras(intent.extras)
 
     // Load the new file
-    getPlayableUri(intent)?.let { uri ->
-      // Avoid blocking UI thread while mpv opens network streams (e.g., HLS).
+    if (playlist.isNotEmpty()) {
+      val resolved = resolveInitialPlaylistItem()
+      if (resolved == null) {
+        Toast.makeText(this, "Video file not found", Toast.LENGTH_SHORT).show()
+        return
+      }
+      val (resolvedIndex, playableUri) = resolved
+      if (resolvedIndex != playlistIndex) {
+        playlistIndex = resolvedIndex
+        val resolvedUri = playlist[resolvedIndex]
+        fileName = getFileNameFromUri(resolvedUri)
+        mediaIdentifier = getMediaIdentifierFromUri(resolvedUri, fileName)
+        setHttpHeadersForUri(resolvedUri)
+        if (playlistPositions.isNotEmpty()) {
+          playlistPositions.getOrNull(resolvedIndex)?.takeIf { it >= 0 }?.let { posMs ->
+            intent.putExtra("position", posMs.toInt())
+          } ?: intent.removeExtra("position")
+        }
+      }
+      consecutiveLoadErrors = 0
+      lastNavigationDirection = 1
       lifecycleScope.launch(Dispatchers.Default) {
-        MPVLib.command("loadfile", uri)
+        MPVLib.command("loadfile", playableUri)
+      }
+    } else {
+      getPlayableUri(intent)?.let { uri ->
+        // Avoid blocking UI thread while mpv opens network streams (e.g., HLS).
+        lifecycleScope.launch(Dispatchers.Default) {
+          MPVLib.command("loadfile", uri)
+        }
       }
     }
   }
@@ -2898,82 +2990,115 @@ class PlayerActivity :
   }
 
   /**
-   * Play the next video in the playlist
+   * Resolve the initial playlist item starting at [playlistIndex], skipping forward (and wrapping)
+   * over any removed/unplayable items so startup never hangs on a dead entry.
    */
-  fun playNext() {
-    if (playlist.isEmpty()) return
-
-    // Use total count if we're doing windowed loading, otherwise use playlist size
-    val effectiveSize = if (playlistTotalCount > 0) playlistTotalCount else playlist.size
-
-    if (viewModel.shuffleEnabled.value) {
-      // Initialize shuffle if not done yet
-      if (shuffledIndices.isEmpty()) {
-        generateShuffledIndices()
+  private fun resolveInitialPlaylistItem(): Pair<Int, String>? {
+    val size = playlist.size
+    if (size == 0) return null
+    val start = playlistIndex.coerceIn(0, size - 1)
+    for (offset in 0 until size) {
+      val candidateIndex = (start + offset) % size
+      val uri = playlist[candidateIndex]
+      val playable = uri.resolvePlayablePlaylistUri(this)
+      if (playable != null) {
+        return candidateIndex to playable
       }
-
-      // Move to next position
-      if (shuffledPosition < shuffledIndices.size - 1) {
-        shuffledPosition++
-        playlistIndex = shuffledIndices[shuffledPosition]
-        loadPlaylistItem(playlistIndex)
-      } else if (viewModel.shouldRepeatPlaylist()) {
-        // At end of shuffled playlist with repeat ALL: regenerate and restart
-        generateShuffledIndices()
-        shuffledPosition = 0
-        playlistIndex = shuffledIndices[0]
-        loadPlaylistItem(playlistIndex)
-      }
-    } else {
-      // Normal sequential playback
-      if (playlistIndex < effectiveSize - 1) {
-        playlistIndex++
-        loadPlaylistItem(playlistIndex)
-      } else if (viewModel.shouldRepeatPlaylist()) {
-        // At end of playlist with repeat ALL: restart from beginning
-        playlistIndex = 0
-        loadPlaylistItem(0)
-      }
+      Log.w(TAG, "Skipping missing/unplayable initial playlist item at index $candidateIndex: $uri")
     }
+    return null
   }
 
   /**
-   * Play the previous video in the playlist
+   * Play the next playable video in the playlist, skipping any removed/unresolvable items.
    */
-  fun playPrevious() {
-    if (playlist.isEmpty()) return
+  fun playNext(): Boolean =
+    advancePlaylist(
+      direction = 1,
+      allowWrap = viewModel.shouldRepeatPlaylist(),
+      regenerateShuffleOnWrap = true,
+      showToastOnFailure = true,
+    )
 
-    // Use total count if we're doing windowed loading, otherwise use playlist size
-    val effectiveSize = if (playlistTotalCount > 0) playlistTotalCount else playlist.size
+  /**
+   * Play the previous playable video in the playlist, skipping any removed/unresolvable items.
+   */
+  fun playPrevious(): Boolean =
+    advancePlaylist(
+      direction = -1,
+      allowWrap = viewModel.shouldRepeatPlaylist(),
+      regenerateShuffleOnWrap = false,
+      showToastOnFailure = true,
+    )
+
+  /**
+   * Walk the playlist in [direction] (+1 next, -1 previous), skipping any items whose backing
+   * video file/URI is missing or unresolvable so MPV never receives a dead URI and hangs.
+   *
+   * @return true if a playable item was found and loaded, false otherwise
+   */
+  private fun advancePlaylist(
+    direction: Int,
+    allowWrap: Boolean,
+    regenerateShuffleOnWrap: Boolean = false,
+    showToastOnFailure: Boolean = true,
+  ): Boolean {
+    if (playlist.isEmpty()) return false
 
     if (viewModel.shuffleEnabled.value) {
-      // Initialize shuffle if not done yet
       if (shuffledIndices.isEmpty()) {
         generateShuffledIndices()
       }
+      val size = shuffledIndices.size
+      if (size == 0) return false
 
-      // Move to previous position
-      if (shuffledPosition > 0) {
-        shuffledPosition--
-        playlistIndex = shuffledIndices[shuffledPosition]
-        loadPlaylistItem(playlistIndex)
-      } else if (viewModel.shouldRepeatPlaylist()) {
-        // At beginning of shuffled playlist with repeat ALL: go to end
-        shuffledPosition = shuffledIndices.size - 1
-        playlistIndex = shuffledIndices[shuffledPosition]
-        loadPlaylistItem(playlistIndex)
+      var regenerated = false
+      var currentPos = shuffledPosition
+      for (step in 1..size) {
+        var nextPos = currentPos + direction
+        if (nextPos < 0 || nextPos >= size) {
+          if (!allowWrap) break
+          if (regenerateShuffleOnWrap && direction > 0 && !regenerated) {
+            generateShuffledIndices()
+            regenerated = true
+            nextPos = 0
+          } else {
+            nextPos = ((nextPos % size) + size) % size
+          }
+        }
+        currentPos = nextPos
+        val candidateIndex = shuffledIndices[nextPos]
+        val uri = playlist.getOrNull(candidateIndex) ?: continue
+        val playableUri = uri.resolvePlayablePlaylistUri(this)
+        if (playableUri != null) {
+          lastNavigationDirection = direction
+          shuffledPosition = nextPos
+          loadPlaylistItemInternal(candidateIndex, playableUri)
+          return true
+        }
+        Log.w(TAG, "Skipping missing/unplayable playlist item at index $candidateIndex: $uri")
       }
     } else {
-      // Normal sequential playback
-      if (playlistIndex > 0) {
-        playlistIndex--
-        loadPlaylistItem(playlistIndex)
-      } else if (viewModel.shouldRepeatPlaylist()) {
-        // At beginning of playlist with repeat ALL: go to last item
-        playlistIndex = effectiveSize - 1
-        loadPlaylistItem(playlistIndex)
+      val size = playlist.size
+      for (step in 1..size) {
+        val rawIndex = playlistIndex + direction * step
+        if (!allowWrap && (rawIndex < 0 || rawIndex >= size)) break
+        val candidateIndex = ((rawIndex % size) + size) % size
+        val uri = playlist[candidateIndex]
+        val playableUri = uri.resolvePlayablePlaylistUri(this)
+        if (playableUri != null) {
+          lastNavigationDirection = direction
+          loadPlaylistItemInternal(candidateIndex, playableUri)
+          return true
+        }
+        Log.w(TAG, "Skipping missing/unplayable playlist item at index $candidateIndex: $uri")
       }
     }
+
+    if (showToastOnFailure) {
+      Toast.makeText(this, "Video file not found", Toast.LENGTH_SHORT).show()
+    }
+    return false
   }
 
   /**
@@ -2985,13 +3110,19 @@ class PlayerActivity :
       Log.e(TAG, "Invalid playlist index: $index (playlist size: ${playlist.size})")
       return
     }
-    loadPlaylistItemInternal(index)
+    val playableUri = playlist[index].resolvePlayablePlaylistUri(this)
+    if (playableUri == null) {
+      Log.w(TAG, "Cannot load missing/unplayable playlist item at index $index: ${playlist[index]}")
+      Toast.makeText(this, "Video file not found", Toast.LENGTH_SHORT).show()
+      return
+    }
+    loadPlaylistItemInternal(index, playableUri)
   }
 
   /**
-   * Internal method to load a playlist item
+   * Internal method to load an already-resolved playlist item.
    */
-  private fun loadPlaylistItemInternal(index: Int) {
+  private fun loadPlaylistItemInternal(index: Int, playableUri: String) {
     if (index < 0 || index >= playlist.size) {
       Log.e(TAG, "Invalid playlist index: $index (playlist size: ${playlist.size})")
       return
@@ -3003,7 +3134,6 @@ class PlayerActivity :
     }
 
     val uri = playlist[index]
-    val playableUri = uri.openContentFd(this) ?: uri.toString()
 
     // Update playlist index
     playlistIndex = index

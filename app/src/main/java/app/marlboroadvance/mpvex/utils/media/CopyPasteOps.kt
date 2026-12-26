@@ -246,6 +246,7 @@ object CopyPasteOps {
             historyUpdates.forEach { (oldPath, newPath) ->
               RecentlyPlayedOps.onVideoRenamed(oldPath, newPath)
               PlaybackStateOps.onVideoRenamed(oldPath, newPath)
+              BookmarkOps.onVideoRenamed(oldPath, newPath)
             }
             movedPaths
           } else {
@@ -670,6 +671,7 @@ object CopyPasteOps {
       if (newPath != null) {
         RecentlyPlayedOps.onVideoRenamed(video.path, newPath)
         PlaybackStateOps.onVideoRenamed(video.path, newPath)
+        BookmarkOps.onVideoRenamed(video.path, newPath)
       }
     }
 

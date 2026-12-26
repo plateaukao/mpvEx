@@ -166,6 +166,23 @@ private fun Uri.tryFileDescriptorFallback(context: Context): String? =
   }.getOrNull()
 
 /**
+ * Resolves a playlist item URI to a playable path/URI for MPV, verifying local files and
+ * content URIs actually exist. Returns null when a local file or content URI has been removed
+ * or cannot be opened, rather than falling back to an unplayable raw `content://` string.
+ */
+internal fun Uri.resolvePlayablePlaylistUri(context: Context): String? =
+  when (scheme) {
+    "content" -> openContentFd(context)
+    "file" -> {
+      val directPath = path
+      val fallbackPath = if (fragment != null) toString().removePrefix("file://") else null
+      directPath?.takeIf { File(it).exists() }
+        ?: fallbackPath?.takeIf { File(it).exists() }
+    }
+    else -> resolveUri(context)
+  }
+
+/**
  * Resolves any URI to a format MPV can play.
  *
  * Returns null if URI scheme is null or unsupported.

@@ -57,9 +57,10 @@ class App : Application() {
       }
     }
 
-    // Remove bookmark thumbnail files with no matching bookmark (non-blocking).
+    // Prune bookmarks whose videos were removed, then sweep orphan thumbnail files (non-blocking).
     applicationScope.launch {
       runCatching {
+        bookmarkRepository.pruneMissingBookmarks(this@App)
         bookmarkRepository.sweepOrphanThumbnails(java.io.File(filesDir, "bookmarks"))
       }
     }

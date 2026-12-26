@@ -64,6 +64,21 @@ interface BookmarkDao {
   @Query("SELECT * FROM BookmarkEntity WHERE mediaIdentifier = :mediaIdentifier")
   suspend fun getBookmarksByMedia(mediaIdentifier: String): List<BookmarkEntity>
 
+  /** Candidate bookmarks matching a video's URI, path, or mediaIdentifier (for delete/rename cleanup). */
+  @Query(
+    """
+    SELECT * FROM BookmarkEntity
+    WHERE videoUri = :videoUri
+       OR videoPath = :videoPath
+       OR mediaIdentifier = :mediaIdentifier
+    """,
+  )
+  suspend fun findBookmarksForVideo(
+    videoUri: String,
+    videoPath: String,
+    mediaIdentifier: String,
+  ): List<BookmarkEntity>
+
   @Query("SELECT * FROM BookmarkEntity ORDER BY createdAt DESC")
   fun observeAllBookmarks(): Flow<List<BookmarkEntity>>
 

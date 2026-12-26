@@ -25,6 +25,7 @@ import androidx.lifecycle.LifecycleOwner
 import app.marlboroadvance.mpvex.BuildConfig
 import app.marlboroadvance.mpvex.domain.media.model.Video
 import app.marlboroadvance.mpvex.utils.history.RecentlyPlayedOps
+import app.marlboroadvance.mpvex.utils.media.BookmarkOps
 import app.marlboroadvance.mpvex.utils.media.MediaLibraryEvents
 import app.marlboroadvance.mpvex.utils.media.PlaybackStateOps
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
@@ -235,7 +236,7 @@ object PermissionUtils {
     ): Pair<Int, Int> =
       withContext(Dispatchers.IO) {
         if (!BuildConfig.SCOPED_STORAGE_ONLY || hasManageStoragePermission()) {
-          deleteVideosDirectly(videos)
+          deleteVideosDirectly(context, videos)
         } else {
           deleteVideosScoped(context, videos)
         }
@@ -244,7 +245,10 @@ object PermissionUtils {
     /**
      * Delete videos using direct file operations (requires MANAGE_EXTERNAL_STORAGE on Android 11+)
      */
-    private suspend fun deleteVideosDirectly(videos: List<Video>): Pair<Int, Int> =
+    private suspend fun deleteVideosDirectly(
+      context: Context,
+      videos: List<Video>,
+    ): Pair<Int, Int> =
       withContext(Dispatchers.IO) {
         var deleted = 0
         var failed = 0
@@ -256,6 +260,7 @@ object PermissionUtils {
               deleted++
               RecentlyPlayedOps.onVideoDeleted(video.path)
               PlaybackStateOps.onVideoDeleted(video.path)
+              BookmarkOps.onVideoDeleted(video.path, video.uri.toString(), context)
               Log.d(TAG, "✓ Deleted: ${video.displayName}")
             } else {
               failed++
@@ -296,6 +301,7 @@ object PermissionUtils {
               deleted++
               RecentlyPlayedOps.onVideoDeleted(video.path)
               PlaybackStateOps.onVideoDeleted(video.path)
+              BookmarkOps.onVideoDeleted(video.path, video.uri.toString(), context)
               Log.d(TAG, "✓ Deleted (scoped request): ${video.displayName}")
             }
           } else {
@@ -310,6 +316,7 @@ object PermissionUtils {
                 deleted++
                 RecentlyPlayedOps.onVideoDeleted(video.path)
                 PlaybackStateOps.onVideoDeleted(video.path)
+                BookmarkOps.onVideoDeleted(video.path, video.uri.toString(), context)
                 Log.d(TAG, "✓ Deleted (scoped): ${video.displayName}")
               } else {
                 failed++
@@ -329,6 +336,7 @@ object PermissionUtils {
               deleted++
               RecentlyPlayedOps.onVideoDeleted(video.path)
               PlaybackStateOps.onVideoDeleted(video.path)
+              BookmarkOps.onVideoDeleted(video.path, video.uri.toString(), context)
               Log.d(TAG, "✓ Deleted (file fallback): ${video.displayName}")
             } else {
               failed++
@@ -380,6 +388,7 @@ object PermissionUtils {
             // Update history
             RecentlyPlayedOps.onVideoRenamed(oldFile.absolutePath, newFile.absolutePath)
             PlaybackStateOps.onVideoRenamed(oldFile.absolutePath, newFile.absolutePath)
+            BookmarkOps.onVideoRenamed(oldFile.absolutePath, newFile.absolutePath)
 
             // Notify that media library has changed
             MediaLibraryEvents.notifyChanged()
@@ -441,6 +450,7 @@ object PermissionUtils {
 
             RecentlyPlayedOps.onVideoRenamed(oldPath, newPath)
             PlaybackStateOps.onVideoRenamed(oldPath, newPath)
+            BookmarkOps.onVideoRenamed(oldPath, newPath)
             MediaLibraryEvents.notifyChanged()
 
             Log.d(TAG, "✓ Renamed (scoped): ${video.displayName} -> $newDisplayName")
